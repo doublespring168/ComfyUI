@@ -1,0 +1,426 @@
+import asyncio
+import filecmp
+import json
+import logging
+import os
+import re
+import tempfile
+from collections import defaultdict
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+
+from aiohttp import web
+
+import folder_paths
+from app.database import db
+
+if db.dependencies_available():
+    from app.assets.services.asset_management import delete_job_outputs, list_job_export_files
+
+
+VIDEO = {".mp4", ".m4v", ".webm", ".mov", ".avi", ".mkv"}
+UUID = re.compile(r"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}")
+ARTWORK = re.compile(
+    rf"({UUID.pattern})_"
+    r"([0-9]{1,15})_([a-f0-9]{64})_[0-9]+(?:_(output|temp))?"
+    r"\.(?:png|webp|jpe?g|gif|avif|bmp|tiff?|mp4|m4v|webm|mov|avi|mkv)"
+)
+
+
+def _checked(root, path):
+    relative = path.relative_to(root)
+    if ".." in relative.parts or path.is_symlink() or path.resolve() != root.resolve() / relative:
+        raise ValueError("Invalid file path")
+    if path.exists() and not path.is_file():
+        raise ValueError("Expected a file")
+    return path
+
+
+def _read(path):
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict):
+        raise ValueError("Invalid gallery record")
+    return data
+
+
+def _kind(run, entry):
+    match = ARTWORK.fullmatch(entry["filename"])
+    if not match or match.groups()[:3] != (run["jobId"], str(run["createdAt"]), run["versionId"]):
+        raise ValueError("Artwork does not match its run")
+    kind = match[4] or entry.get("type")
+    if kind:
+        if kind not in ("output", "temp") or entry.get("type", kind) != kind:
+            raise ValueError("Invalid output type")
+        return kind
+
+    # Older archives didn't record the output type. Match the gallery's legacy filter.
+    node = run.get("prompt", {}).get(entry["nodeId"], {}).get("class_type")
+    if node in ("PreviewImage", "ImageCropV2") or (node != "SaveImage" and entry["originalFilename"].lower().startswith("comfyui_temp_")):
+        return "temp"
+    return "output"
+
+
+def _archive(directory, filename):
+    if Path(filename).suffix in VIDEO:
+        return directory / "videos" / (filename + ".json")
+    return directory / "images" / filename
+
+
+def _history_files(job):
+    for node_id, output in job.get("outputs", {}).items():
+        if not isinstance(output, dict):
+            continue
+        for items in output.values():
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if isinstance(item, dict) and item.get("filename"):
+                    yield node_id, item
+
+
+def _media_path(kind, name, subfolder):
+    if not isinstance(subfolder, str) or "\x00" in subfolder or ":" in subfolder:
+        raise ValueError("Invalid subfolder")
+    folder = Path(subfolder.replace("\\", "/"))
+    if folder.is_absolute() or ".." in folder.parts:
+        raise ValueError("Invalid subfolder")
+    return Path(folder_paths.get_directory_by_type(kind)).absolute() / folder / name
+
+
+def _original(entry, archive, kind, history, assets, legacy):
+    name = entry["originalFilename"]
+    if not isinstance(name, str) or any(c in name for c in "/\\:\x00") or Path(name).suffix.lower() != Path(entry["filename"]).suffix:
+        raise ValueError("Invalid original filename")
+    base = Path(folder_paths.get_directory_by_type(kind)).absolute()
+    subfolder = entry.get("subfolder")
+    if archive.suffix == ".json":
+        ref = _read(archive)
+        if (ref["filename"] != name or not isinstance(ref["subfolder"], str) or kind != "output"
+                or subfolder is not None and subfolder != ref["subfolder"]):
+            raise ValueError("Invalid video reference")
+        subfolder = ref["subfolder"]
+
+    candidates = history.get((entry["nodeId"], kind, name), set()) if history is not None else set()
+    if history is not None and not candidates and kind == "output":
+        raise ValueError("Output does not match its job")
+    if not candidates:
+        candidates = {path for path in assets.get(name, ()) if path.is_relative_to(base)}
+    if subfolder is not None:
+        path = _media_path(kind, name, subfolder)
+        if candidates and path not in candidates:
+            raise ValueError("Output does not match its job")
+        return _checked(base, path)
+    if len(candidates) == 1:
+        return _checked(base, next(iter(candidates)))
+    if not candidates:
+        # Old image records lack subfolders. A basename alone cannot identify an original.
+        if kind not in legacy:
+            index = defaultdict(list)
+            for parent, _, files in os.walk(base):
+                for file in files:
+                    index[file].append(parent)
+            legacy[kind] = index
+        candidates = [Path(parent) / name for parent in legacy[kind].get(name, ())]
+    matches = [path for path in candidates if _checked(base, path).exists() and filecmp.cmp(archive, path, shallow=False)]
+    if len(matches) > 1:
+        raise ValueError("Ambiguous original file")
+    return matches[0] if matches else None
+
+
+def _materials(prompt):
+    for node in prompt.values():
+        for value in node.get("inputs", {}).values():
+            for item in value if isinstance(value, list) else [value]:
+                if not isinstance(item, str):
+                    continue
+                name, _, suffix = item.rstrip().rpartition("[")
+                if suffix.lower() in ("output]", "temp]"):
+                    root = folder_paths.get_directory_by_type(suffix[:-1].lower())
+                    yield Path(root).absolute() / name.rstrip().replace("\\", "/")
+
+
+def _references(users, directory, files, updates, originals, versions):
+    # Count references in the gallery as it will look after the entire selection is removed.
+    shared = set()
+    retained = defaultdict(set)
+    unused_versions = versions.copy()
+    by_name = defaultdict(set)
+    for path, kind in originals.items():
+        by_name[path.name, kind].add(path)
+
+    names = {p.name for p in originals}
+    encoded = {json.dumps(name, ensure_ascii=ascii_only)[1:-1].encode() for name in names for ascii_only in (True, False)}
+    version_ids = {version.encode() for version in versions}
+    for other in users.glob("*/workflow-works/*/runs/*.json"):
+        if other in files or not UUID.fullmatch(other.stem) or not UUID.fullmatch(other.parents[1].name):
+            continue
+        same_workflow = other.parent.parent == directory
+        data = updates.get(other)
+        if data is None:
+            raw = _checked(users, other).read_bytes()
+            if not any(name in raw for name in encoded) and not (same_workflow and any(key in raw for key in version_ids)):
+                continue
+            data = json.loads(raw)
+        if same_workflow:
+            unused_versions.discard(data["versionId"])
+        shared.update(originals.keys() & _materials(data.get("prompt", {})))
+        for entry in data["images"]:
+            name = entry.get("originalFilename")
+            if name not in names:
+                continue
+            kind = _kind(data, entry)
+            candidates = by_name.get((name, kind))
+            if not candidates:
+                continue
+            folder = entry.get("subfolder")
+            if folder is None:
+                archive = _checked(users, _archive(other.parent.parent, entry["filename"]))
+                if archive.suffix == ".json":
+                    folder = _read(archive)["subfolder"]
+            if folder is not None:
+                paths = {_media_path(kind, name, folder)} & candidates
+            else:
+                paths = {p for p in candidates if not archive.exists() or not p.exists() or filecmp.cmp(archive, p, shallow=False)}
+            shared.update(paths)
+            retained[data["jobId"]].update(paths)
+
+    # A concurrent save writes its archives before publishing the run.
+    for sub in ("images", "videos"):
+        for path in (directory / sub).glob("*"):
+            if path not in files and (match := ARTWORK.fullmatch(path.name.removesuffix(".json"))):
+                unused_versions.discard(match[3])
+    return shared, retained, unused_versions
+
+
+def _updated_history(job, workflow_id, removed, last):
+    if not job:
+        return None
+    prompt = job["prompt"]
+    workflow = prompt[3].get("extra_pnginfo", {}).get("workflow", {})
+    if workflow.get("id", workflow_id).lower() != workflow_id:
+        raise ValueError("Job belongs to a different workflow")
+
+    def keep(item):
+        if not isinstance(item, dict) or not item.get("filename"):
+            return True
+        kind = item.get("type", "output")
+        return kind not in ("output", "temp") or _media_path(kind, item["filename"], item.get("subfolder", "")) not in removed
+
+    outputs = job["outputs"].copy()
+    for node, output in job["outputs"].items():
+        if not isinstance(output, dict):
+            continue
+        updated = output.copy()
+        for key, items in output.items():
+            if isinstance(items, list):
+                updated[key] = [item for item in items if keep(item)]
+                if not updated[key]:
+                    del updated[key]
+        if updated:
+            outputs[node] = updated
+        else:
+            del outputs[node]
+    result = {**job, "outputs": outputs}
+    return None if last and not any(_history_files(result)) else result
+
+
+def _apply_changes(files, updates, session, expected):
+    # Keep each original on its own filesystem until the edits and database commit succeed.
+    with ExitStack() as staging, ExitStack() as rollback:
+        folders = {}
+        for index, path in enumerate(files | updates.keys()):
+            if path not in expected and not path.exists():
+                continue
+            if path.parent not in folders:
+                folders[path.parent] = Path(staging.enter_context(tempfile.TemporaryDirectory(prefix=".gallery-", dir=path.parent)))
+            work = folders[path.parent]
+            old = work / str(index)
+            path.replace(old)
+            rollback.callback(old.replace, path)
+            if path in expected:
+                before = expected[path]
+                after = old.stat()
+                if not os.path.samestat(before, after) or (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                    raise ValueError("File changed during deletion")
+            if path in updates:
+                new = work / "new"
+                new.write_text(json.dumps(updates[path], ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                new.replace(path)
+        if session is not None:
+            session.commit()
+        rollback.pop_all()
+
+
+def _selected_run(users, directory, run_path, names):
+    run = _read(run_path) if run_path.exists() else None
+    entries = {entry["filename"]: _kind(run, entry) for entry in run["images"]} if run else {}
+    # A retry may include items that have already been removed.
+    for name in names - entries.keys():
+        if _checked(users, _archive(directory, name)).exists():
+            raise ValueError("Missing run entry")
+    selected = names & entries.keys()
+    if not selected:
+        return None
+    if (run["jobId"] != run_path.stem or not isinstance(run["createdAt"], int)
+            or run.get("workflow", {}).get("id", directory.name).lower() != directory.name
+            or len(entries) != len(run["images"]) or any(entries[name] != "output" for name in selected)):
+        raise ValueError("Invalid artwork")
+    remaining = [entry for entry in run["images"] if entry["filename"] not in selected]
+    if not any(entries[entry["filename"]] == "output" for entry in remaining):
+        remaining = []
+    removed = [(entry, entries[entry["filename"]]) for entry in run["images"] if not remaining or entry["filename"] in selected]
+    return {**run, "images": remaining}, removed
+
+
+def _delete(profile, workflow_id, selection, queue):
+    users = Path(folder_paths.get_user_directory()).absolute()
+    directory = profile / "workflow-works" / workflow_id
+    history = queue.get_history()
+    assets = defaultdict(lambda: defaultdict(set))
+    if db.can_create_session():
+        for asset in list_job_export_files(list(selection.keys() - history.keys()), include_previews=True):
+            path = Path(asset.path)
+            assets[asset.job_id][path.name].add(path)
+
+    files, updates, expected = set(), {}, {}
+    originals, legacy = {}, {}
+    verified, versions = set(), set()
+    job_paths = {}
+    for job_id, names in selection.items():
+        run_path = _checked(users, directory / "runs" / (job_id + ".json"))
+        if run_path.exists():
+            expected[run_path] = run_path.stat()
+        result = _selected_run(users, directory, run_path, names)
+        if not result:
+            continue
+        run, removed = result
+        if run["images"]:
+            updates[run_path] = run
+        else:
+            files.add(run_path)
+            files.add(_checked(users, directory.parent / "pending" / f"{job_id}_{workflow_id}.json"))
+            versions.add(run["versionId"])
+
+        job_paths[job_id] = set()
+        history_files = None
+        if job_id in history:
+            history_files = defaultdict(set)
+            for node, item in _history_files(history[job_id]):
+                kind = item.get("type", "output")
+                if kind in ("output", "temp"):
+                    name = item["filename"]
+                    history_files[node, kind, name].add(_media_path(kind, name, item.get("subfolder", "")))
+        for entry, kind in removed:
+            archive = _checked(users, _archive(directory, entry["filename"]))
+            expected[archive] = archive.stat()
+            files.add(archive)
+            path = _original(entry, archive, kind, history_files, assets[job_id], legacy)
+            if path is None:
+                continue
+            job_paths[job_id].add(path)
+            originals[path] = kind
+            if not path.exists():
+                verified.add(path)
+                continue
+            expected[path] = path.stat()
+            if archive.suffix == ".json":
+                if expected[path].st_mtime_ns <= expected[archive].st_mtime_ns:
+                    verified.add(path)
+            elif filecmp.cmp(archive, path, shallow=False):
+                verified.add(path)
+
+    if not job_paths:
+        return
+    shared, retained, unused_versions = _references(users, directory, files, updates, originals, versions)
+    for version in unused_versions:
+        files.add(_checked(users, directory / "versions" / (version + ".json")))
+
+    updated_jobs = {}
+    for job_id, paths in job_paths.items():
+        paths.difference_update(retained[job_id])
+        if job_id in history:
+            last = directory / "runs" / (job_id + ".json") in files
+            updated_jobs[job_id] = _updated_history(history[job_id], workflow_id, paths, last)
+    names = {path.name for path in originals}
+    for job_id, job in history.items():
+        job = updated_jobs.get(job_id, job)
+        if job is None:
+            continue
+        for _, item in _history_files(job):
+            kind = item.get("type", "output")
+            if kind in ("output", "temp") and item["filename"] in names:
+                shared.add(_media_path(kind, item["filename"], item.get("subfolder", "")))
+
+    with db.create_write_session() if db.can_create_session() else nullcontext() as session:
+        if session is not None:
+            keep, previews = delete_job_outputs(
+                session, {job: {str(p) for p in paths} for job, paths in job_paths.items()}, {str(p) for p in verified - shared},
+            )
+            shared.update(Path(p) for p in keep)
+            base = Path(folder_paths.get_previews_directory()).absolute()
+            files.update(_checked(base, Path(p)) for p in previews)
+        removed = verified - shared
+        files.update(removed & expected.keys())
+        sources = _checked(users, directory.parent / "material-sources.json")
+        if sources.exists() and removed:
+            expected[sources] = sources.stat()
+            data = _read(sources)
+            for path in removed:
+                kind = originals[path]
+                key = kind + "/" + path.relative_to(Path(folder_paths.get_directory_by_type(kind)).absolute()).as_posix()
+                if key in data:
+                    del data[key]
+                    updates[sources] = data
+        _apply_changes(files, updates, session, expected)
+
+    with queue.mutex:
+        for job_id, updated in updated_jobs.items():
+            if queue.history.get(job_id) is not history[job_id]:
+                continue
+            if updated is None:
+                queue.delete_history_item(job_id)
+            else:
+                queue.history[job_id] = updated
+
+
+def add_routes(routes, users, queue):
+    lock = asyncio.Lock()
+
+    @routes.post("/userdata/workflow-works/{workflow_id}/delete")
+    @routes.delete("/userdata/workflow-works/{workflow_id}/{filename}")
+    async def delete_artwork(request):
+        workflow_id = request.match_info["workflow_id"]
+        try:
+            profile = users.get_request_user_filepath(request, None, create_dir=False)
+        except KeyError:
+            return web.Response(status=403)
+        if not profile:
+            return web.Response(status=403)
+        if not UUID.fullmatch(workflow_id):
+            return web.Response(status=400)
+        if request.method == "POST":
+            if request.content_type != "application/json":
+                return web.Response(status=400)
+            try:
+                body = await request.json()
+            except ValueError:
+                return web.Response(status=400)
+            if not isinstance(body, dict) or not isinstance(body.get("filenames"), list) or not body["filenames"]:
+                return web.Response(status=400)
+            filenames = body["filenames"]
+        else:
+            filenames = [request.match_info["filename"]]
+        selection = defaultdict(set)
+        for filename in filenames:
+            if not isinstance(filename, str) or not (match := ARTWORK.fullmatch(filename)):
+                return web.Response(status=400)
+            selection[match[1]].add(filename)
+        try:
+            async with lock:
+                await asyncio.to_thread(_delete, Path(profile).absolute(), workflow_id, selection, queue)
+        except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
+            return web.Response(status=409, text="Invalid or conflicting artwork records")
+        except OSError:
+            logging.exception("Failed to delete artwork")
+            return web.Response(status=500)
+        return web.Response(status=204)

@@ -60,8 +60,9 @@ if dependencies_available():
     from app.assets.services.preview_rules import preview_fields
     from app.asset_export import AssetExportManager
 
-from app import agent_host
+from app import agent_host, workflow_gallery
 from app.user_manager import UserManager, user_css_file_response
+from app.backup_routes import BackupRoutes
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
@@ -1333,6 +1334,8 @@ class PromptServer():
                 bundled=FrontendManager.serves_bundled(self.web_root),
             )
         self.user_manager.add_routes(self.routes)
+        workflow_gallery.add_routes(self.routes, self.user_manager, self.prompt_queue)
+        BackupRoutes(self.user_manager, self.prompt_queue, self.asset_manager).register(self.app)
         self.model_file_manager.add_routes(self.routes)
         self.custom_node_manager.add_routes(self.routes, self.app, nodes.LOADED_MODULE_DIRS.items())
         self.subgraph_manager.add_routes(self.routes, nodes.LOADED_MODULE_DIRS.items())

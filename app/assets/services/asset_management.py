@@ -29,7 +29,7 @@ from app.assets.database.queries.records import (
     get_preview_file_paths_by_ids,
     rename_record,
 )
-from app.assets.helpers import get_utc_now, normalize_tags, validate_blake3_hash
+from app.assets.helpers import get_utc_now, mtime_ns_to_utc, normalize_tags, validate_blake3_hash
 from app.assets.services.lookup import lookup_for_view
 from app.assets.services.schemas import (
     AssetData,
@@ -169,31 +169,90 @@ def _is_core_preview(session, record: Asset) -> bool:
     return Path(os.path.realpath(path)).is_relative_to(os.path.realpath(folder_paths.get_previews_directory()))
 
 
-def _drop_unused_content(session, content_id: str) -> None:
-    """Remove a preview's content row and file once no record uses them."""
+def _drop_unused_content(session, content_id: str) -> str | None:
+    """Remove unused preview content and return its file if safe to delete."""
     if session.scalar(select(Asset.id).where(Asset.content_id == content_id).limit(1)) is not None:
-        return
+        return None
     content = session.get(AssetContent, content_id)
     session.delete(content)
     session.flush()
     # A missing row's path may since belong to a live row: an identical preview saved again.
     if content.is_missing or session.scalar(select(AssetContent.id).where(AssetContent.path == content.path).limit(1)):
+        return None
+    return content.path
+
+
+def _remove_preview_file(path: str | None) -> None:
+    if path is None:
         return
     try:
-        os.remove(content.path)
+        os.remove(path)
     except OSError:
-        logging.warning("Could not remove preview file %s", content.path, exc_info=True)
+        logging.warning("Could not remove preview file %s", path, exc_info=True)
+
+
+def _drop_unused_preview(session, preview_id: str) -> str | None:
+    preview = session.get(Asset, preview_id)
+    if preview is None or session.scalar(select(Asset.id).where(Asset.preview_id == preview_id).limit(1)) is not None:
+        return None
+    if not _is_core_preview(session, preview):
+        return None
+    content_id = preview.content_id
+    delete_record(session, preview_id)
+    return _drop_unused_content(session, content_id)
 
 
 def reclaim_preview(session, preview_id: str) -> None:
     """Delete a Core preview, and its file, once no record links or uses them."""
-    preview = session.get(Asset, preview_id)
-    if preview is None or session.scalar(select(Asset.id).where(Asset.preview_id == preview_id).limit(1)) is not None:
-        return
-    if _is_core_preview(session, preview):
-        content_id = preview.content_id
-        delete_record(session, preview_id)
-        _drop_unused_content(session, content_id)
+    _remove_preview_file(_drop_unused_preview(session, preview_id))
+
+
+def delete_job_outputs(session, paths_by_job: dict[str, set[str]], exclusive: set[str]) -> tuple[set[str], set[str]]:
+    """Remove job records and return output paths to keep and orphaned preview files to delete."""
+    paths = set().union(*paths_by_job.values())
+    contents = session.scalars(select(AssetContent).where(AssetContent.path.in_(paths))).all()
+    if not contents:
+        return set(), set()
+
+    # A scan of pre-existing outputs uses the file's mtime as the record's creation time.
+    scanned = set()
+    for content in contents:
+        if content.path not in exclusive or content.is_missing or content.mtime_ns is None:
+            continue
+        if len(content.records) == 1:
+            record = content.records[0]
+            if (record.job_id is None and record.name == os.path.basename(content.path)
+                    and record.created_at == mtime_ns_to_utc(content.mtime_ns, 0)):
+                scanned.add(record.id)
+
+    content_paths = {content.id: content.path for content in contents}
+    candidates = session.execute(
+        select(Asset.id, Asset.content_id, Asset.preview_id, Asset.job_id).where(
+            Asset.job_id.in_(list(paths_by_job)) | Asset.id.in_(scanned),
+            Asset.content_id.in_(list(content_paths)),
+            Asset.id.in_(select(AssetTag.asset_id).where(AssetTag.tag_name.in_(("output", "temp")))),
+            Asset.id.not_in(select(Asset.preview_id).where(Asset.preview_id.is_not(None))),
+        )
+    ).all()
+    records = [r for r in candidates if r.id in scanned or content_paths[r.content_id] in paths_by_job[r.job_id]]
+    for record in records:
+        delete_record(session, record.id)
+    previews = set()
+    for preview_id in {record.preview_id for record in records if record.preview_id}:
+        path = _drop_unused_preview(session, preview_id)
+        if path is not None:
+            previews.add(path)
+
+    # Only the last reference to live content can release the file currently at that path.
+    keep = {content.path for content in contents}
+    content_ids = {content.id for content in contents if content.path in exclusive and not content.is_missing}
+    content_ids.update(record.content_id for record in records)
+    for content in session.scalars(select(AssetContent).where(AssetContent.id.in_(content_ids), ~AssetContent.records.any())):
+        session.delete(content)
+        if not content.is_missing:
+            keep.discard(content.path)
+    session.flush()
+    return keep, previews
 
 
 def delete_asset_reference(
@@ -208,7 +267,7 @@ def delete_asset_reference(
         is_core_preview = _is_core_preview(session, record)
         delete_record(session, reference_id)
         if is_core_preview:
-            _drop_unused_content(session, content_id)
+            _remove_preview_file(_drop_unused_content(session, content_id))
         if preview_id:
             reclaim_preview(session, preview_id)
         session.commit()
