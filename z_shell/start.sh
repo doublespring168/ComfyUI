@@ -5,5 +5,6 @@ cd /work/wp/ComfyUI
   --listen 0.0.0.0 \
   --port 7676 \
   --force-output-rerun \
+  --enable-assets \
   --models-directory /data/ai_models/comfyui-video
 
