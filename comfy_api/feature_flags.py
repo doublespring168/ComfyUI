@@ -199,7 +199,9 @@ def get_server_features() -> dict[str, Any]:
     Returns:
         Dictionary of server feature flags
     """
-    return SERVER_FEATURE_FLAGS.copy()
+    features = SERVER_FEATURE_FLAGS.copy()
+    features["asset_delete_selected"] = features["assets"] and not args.multi_user
+    return features
 
 
 def set_server_feature(name: str, value: Any) -> None:

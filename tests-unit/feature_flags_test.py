@@ -2,6 +2,7 @@
 
 import pytest
 
+from comfy.cli_args import args
 from comfy_api.feature_flags import (
     get_connection_feature,
     supports_feature,
@@ -44,6 +45,12 @@ class TestFeatureFlags:
         """A no-argument call must report the current assets flag, not a default."""
         monkeypatch.setitem(SERVER_FEATURE_FLAGS, "assets", True)
         assert get_server_features()["assets"] is True
+
+    @pytest.mark.parametrize("assets,multi_user,expected", [(True, False, True), (False, False, False), (True, True, False)])
+    def test_selected_deletion_requires_single_user_assets(self, monkeypatch, assets, multi_user, expected):
+        monkeypatch.setitem(SERVER_FEATURE_FLAGS, "assets", assets)
+        monkeypatch.setattr(args, "multi_user", multi_user)
+        assert get_server_features()["asset_delete_selected"] is expected
 
     def test_get_connection_feature_with_missing_sid(self):
         """Test getting feature for non-existent session ID."""

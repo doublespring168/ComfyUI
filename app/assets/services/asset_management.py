@@ -9,7 +9,7 @@ import logging
 import mimetypes
 import os
 from pathlib import Path
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 from sqlalchemy import delete, select, update
 
@@ -31,6 +31,7 @@ from app.assets.database.queries.records import (
 )
 from app.assets.helpers import get_utc_now, mtime_ns_to_utc, normalize_tags, validate_blake3_hash
 from app.assets.services.lookup import lookup_for_view
+from app.assets.services.path_utils import compute_asset_response_paths
 from app.assets.services.schemas import (
     AssetData,
     AssetDetailResult,
@@ -253,6 +254,56 @@ def delete_job_outputs(session, paths_by_job: dict[str, set[str]], exclusive: se
             keep.discard(content.path)
     session.flush()
     return keep, previews
+
+
+class MediaDeletion(NamedTuple):
+    jobs: dict[tuple[str, Path], set[str | None]]
+    files: dict[Path, AssetContent]
+    exclusive: set[Path]
+    previews: dict[Path, AssetContent]
+    remaining_jobs: set[str]
+
+
+def delete_selected_media(session, asset_ids: set[str]) -> MediaDeletion:
+    records = session.scalars(select(Asset).where(Asset.id.in_(asset_ids))).all()
+    if len(records) != len(asset_ids):
+        raise ValueError("Asset selection is out of date")
+    if session.scalar(select(Asset.id).where(Asset.preview_id.in_(asset_ids), Asset.id.not_in(asset_ids)).limit(1)):
+        raise ValueError("Another asset uses this preview")
+
+    jobs = {}
+    locations = {}
+    files = {}
+    for record in records:
+        content = record.content
+        location = compute_asset_response_paths(content.path)
+        kind = location[0].partition("/")[0] if location else None
+        tags = {tag.name for tag in record.tags}
+        if kind not in {"input", "output", "temp"} or kind not in tags or tags.intersection({"models", "preview"}):
+            raise PermissionError("Expected a media asset")
+        if content.is_missing:
+            raise ValueError("Asset no longer live")
+        path = Path(content.path)
+        locations[content.id] = kind, path
+        files[path] = content
+        jobs.setdefault((kind, path), set()).add(record.job_id)
+
+    session.execute(delete(Asset).where(Asset.id.in_(asset_ids)))
+    previews = {}
+    for preview_id in {record.preview_id for record in records if record.preview_id}:
+        preview = session.get(Asset, preview_id)
+        path = _drop_unused_preview(session, preview_id)
+        if path:
+            previews[Path(path)] = preview.content
+
+    unused = set(locations)
+    for content_id, job_id in session.execute(select(Asset.content_id, Asset.job_id).where(Asset.content_id.in_(locations))):
+        unused.discard(content_id)
+        jobs[locations[content_id]].discard(job_id)
+    session.execute(delete(AssetContent).where(AssetContent.id.in_(unused)))
+    selected_jobs = {job for ids in jobs.values() for job in ids if job is not None}
+    remaining = set(session.scalars(select(Asset.job_id).where(Asset.job_id.in_(selected_jobs))))
+    return MediaDeletion(jobs, files, {locations[i][1] for i in unused}, previews, remaining)
 
 
 def delete_asset_reference(

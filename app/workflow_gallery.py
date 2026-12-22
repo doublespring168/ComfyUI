@@ -15,7 +15,8 @@ import folder_paths
 from app.database import db
 
 if db.dependencies_available():
-    from app.assets.services.asset_management import delete_job_outputs, list_job_export_files
+    from app.assets.services.asset_management import delete_job_outputs, delete_selected_media, list_job_export_files
+    from app.assets.services.file_utils import verify_file_unchanged
 
 
 VIDEO = {".mp4", ".m4v", ".webm", ".mov", ".avi", ".mkv"}
@@ -195,10 +196,10 @@ def _references(users, directory, files, updates, originals, versions):
 def _updated_history(job, workflow_id, removed, last):
     if not job:
         return None
-    prompt = job["prompt"]
-    workflow = prompt[3].get("extra_pnginfo", {}).get("workflow", {})
-    if workflow.get("id", workflow_id).lower() != workflow_id:
-        raise ValueError("Job belongs to a different workflow")
+    if workflow_id is not None:
+        workflow = job["prompt"][3].get("extra_pnginfo", {}).get("workflow", {})
+        if workflow.get("id", workflow_id).lower() != workflow_id:
+            raise ValueError("Job belongs to a different workflow")
 
     def keep(item):
         if not isinstance(item, dict) or not item.get("filename"):
@@ -221,7 +222,19 @@ def _updated_history(job, workflow_id, removed, last):
         else:
             del outputs[node]
     result = {**job, "outputs": outputs}
-    return None if last and not any(_history_files(result)) else result
+    return None if last and not outputs else result
+
+
+def _remove_sources(users, gallery, originals, updates, expected):
+    sources = _checked(users, gallery / "material-sources.json")
+    if sources.is_file() and originals:
+        expected[sources] = sources.stat()
+        data = _read(sources)
+        for path, kind in originals.items():
+            key = kind + "/" + path.relative_to(Path(folder_paths.get_directory_by_type(kind)).absolute()).as_posix()
+            if key in data:
+                del data[key]
+                updates[sources] = data
 
 
 def _apply_changes(files, updates, session, expected):
@@ -361,16 +374,7 @@ def _delete(profile, workflow_id, selection, queue):
             files.update(_checked(base, Path(p)) for p in previews)
         removed = verified - shared
         files.update(removed & expected.keys())
-        sources = _checked(users, directory.parent / "material-sources.json")
-        if sources.exists() and removed:
-            expected[sources] = sources.stat()
-            data = _read(sources)
-            for path in removed:
-                kind = originals[path]
-                key = kind + "/" + path.relative_to(Path(folder_paths.get_directory_by_type(kind)).absolute()).as_posix()
-                if key in data:
-                    del data[key]
-                    updates[sources] = data
+        _remove_sources(users, directory.parent, {path: originals[path] for path in removed}, updates, expected)
         _apply_changes(files, updates, session, expected)
 
     with queue.mutex:
@@ -383,8 +387,164 @@ def _delete(profile, workflow_id, selection, queue):
                 queue.history[job_id] = updated
 
 
+def _selected_archives(users, gallery, selection, expected):
+    files, updates, legacy = set(), {}, {}
+    job_paths = defaultdict(set)
+    jobs = selection.jobs
+    for (_, path), ids in jobs.items():
+        for job in ids:
+            if job is not None:
+                job_paths[job].add(path)
+    names = {path.name for kind, path in jobs if kind != "input"}
+    if not names:
+        return files, updates, job_paths
+    scanned = any(None in ids for ids in jobs.values())
+    for source in gallery.glob("*/runs/*.json"):
+        job = source.stem
+        directory = source.parent.parent
+        if not UUID.fullmatch(job) or not UUID.fullmatch(directory.name) or (not scanned and job not in job_paths):
+            continue
+        stat = _checked(users, source).stat()
+        run = _read(source)
+        if run["jobId"] != job or run["workflow"].get("id", directory.name).lower() != directory.name:
+            raise ValueError("Run does not belong to workflow")
+        entries = {}
+        selected = set()
+        for entry in run["images"]:
+            kind = _kind(run, entry)
+            archive = _checked(users, _archive(directory, entry["filename"]))
+            entries[archive] = (kind, entry)
+            if entry["originalFilename"] not in names:
+                continue
+            path = _original(entry, archive, kind, None, {}, legacy)
+            ids = jobs.get((kind, path), set())
+            if job not in ids and not (None in ids and path in selection.exclusive):
+                continue
+            if path.exists():
+                if archive.suffix == ".json":
+                    if path.stat().st_mtime_ns > archive.stat().st_mtime_ns:
+                        raise ValueError("Replaced video")
+                elif not filecmp.cmp(archive, path, shallow=False):
+                    raise ValueError("Replaced image")
+            selected.add(archive)
+            job_paths[job].add(path)
+        if not selected:
+            continue
+        if len(entries) != len(run["images"]):
+            raise ValueError("Duplicate gallery entry")
+        remaining = [entry for archive, (_, entry) in entries.items() if archive not in selected]
+        expected[source] = stat
+        if (remaining and job not in selection.remaining_jobs and any(entries[p][0] == "output" for p in selected)
+                and all(_kind(run, entry) == "temp" for entry in remaining)):
+            for entry in remaining:
+                subfolder = entry.get("subfolder")
+                if subfolder is not None:
+                    job_paths[job].add(_media_path("temp", entry["originalFilename"], subfolder))
+            selected.update(entries)
+            remaining = []
+        if not remaining:
+            files.add(source)
+            marker = _checked(users, gallery / "pending" / f"{job}_{directory.name}.json")
+            if marker.is_file():
+                expected[marker] = marker.stat()
+                files.add(marker)
+        else:
+            updates[source] = {**run, "images": remaining}
+        for archive in selected:
+            expected[archive] = archive.stat()
+            files.add(archive)
+    return files, updates, job_paths
+
+
+def _verify_content(root, path, content, expected):
+    _checked(root, path)
+    if path.resolve().is_relative_to(Path(folder_paths.get_user_directory()).resolve()):
+        raise PermissionError("Protected user data")
+    if path.exists():
+        stat = path.stat()
+        if not verify_file_unchanged(content.mtime_ns, content.size_bytes, stat):
+            raise ValueError("Media file changed")
+        expected[path] = stat
+
+
+def _delete_selected(profile, asset_ids, queue):
+    users = Path(folder_paths.get_user_directory()).absolute()
+    gallery = profile / "workflow-works"
+    expected = {}
+    with db.create_write_session() as session:
+        selection = delete_selected_media(session, asset_ids)
+        originals = {}
+        for kind, path in selection.jobs:
+            root = Path(folder_paths.get_directory_by_type(kind)).absolute()
+            _verify_content(root, path, selection.files[path], expected)
+            if path in selection.exclusive:
+                originals[path] = kind
+
+        files, updates, job_paths = _selected_archives(users, gallery, selection, expected)
+        shared, _, _ = _references(users, gallery, files, updates, originals, set())
+        if shared:
+            raise ValueError("Other artwork still uses this file")
+        files.update(selection.exclusive & expected.keys())
+        for path, content in selection.previews.items():
+            _verify_content(Path(folder_paths.get_previews_directory()).absolute(), path, content, expected)
+            if path in expected:
+                files.add(path)
+        _remove_sources(users, gallery, originals, updates, expected)
+
+        with queue.mutex:
+            changed = {}
+            for job_id, job in queue.history.items():
+                if job_id in job_paths:
+                    job = _updated_history(job, None, job_paths[job_id], True)
+                    changed[job_id] = job
+                if job is None:
+                    continue
+                for _, item in _history_files(job):
+                    kind = item.get("type", "output")
+                    if kind in ("output", "temp") and _media_path(kind, item["filename"], item.get("subfolder", "")) in selection.exclusive:
+                        raise ValueError("Other history item uses this file")
+            _apply_changes(files, updates, session, expected)
+            for job_id, job in changed.items():
+                if job is None:
+                    queue.delete_history_item(job_id)
+                else:
+                    queue.history[job_id] = job
+
+
 def add_routes(routes, users, queue):
     lock = asyncio.Lock()
+
+    @routes.post("/assets/delete-selected")
+    async def delete_selected(request):
+        if db.args.disable_assets or not db.can_create_session():
+            return web.Response(status=503)
+        if db.args.multi_user:
+            return web.Response(status=403)
+        if request.content_type != "application/json":
+            return web.Response(status=400)
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.Response(status=400)
+        if not isinstance(body, dict) or set(body) != {"asset_ids"}:
+            return web.Response(status=400)
+        ids = body["asset_ids"]
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and UUID.fullmatch(i) for i in ids):
+            return web.Response(status=400)
+        profile = users.get_request_user_filepath(request, None, create_dir=False)
+        if not profile:
+            return web.Response(status=403)
+        try:
+            async with lock:
+                await asyncio.to_thread(_delete_selected, Path(profile).absolute(), set(ids), queue)
+        except PermissionError:
+            return web.Response(status=403)
+        except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
+            return web.Response(status=409, text="Missing, changed or shared media")
+        except OSError:
+            logging.exception("Failed to delete selected media")
+            return web.Response(status=500)
+        return web.Response(status=204)
 
     @routes.post("/userdata/workflow-works/{workflow_id}/delete")
     @routes.delete("/userdata/workflow-works/{workflow_id}/{filename}")

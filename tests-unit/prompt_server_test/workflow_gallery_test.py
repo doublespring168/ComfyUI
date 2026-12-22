@@ -10,7 +10,7 @@ from aiohttp import web
 
 import folder_paths
 from app import workflow_gallery
-from app.assets.database.models import Asset, AssetContent
+from app.assets.database.models import Asset, AssetContent, AssetTag
 from app.assets.database.queries.records import create_content, create_record
 from app.assets.helpers import mtime_ns_to_utc
 from app.assets.services.ingest import register_cached_output, register_executed_output
@@ -401,3 +401,156 @@ async def test_selection_includes_both_old_and_current_output_at_reused_path(sit
     current = save(site, ("output", "work.png", b"current"))
     assert await delete_selection(site, current.urls[0], old.urls[0]) == 204
     assert not current.media[0].exists() and not site.history
+
+
+@pytest.fixture
+def media(file_db, monkeypatch, site):
+    monkeypatch.setattr(db.args, "disable_assets", False)
+
+    async def delete(*ids):
+        return (await site.client.post("/assets/delete-selected", json={"asset_ids": ids})).status
+
+    return delete
+
+
+async def test_selected_assets_remove_only_the_matching_outputs_and_keep_workflow_versions(site, media):
+    first = save(site, ("output", "a/shared.png", b"selected"), ("output", "b/shared.png", b"retained"))
+    second = save(site, ("temp", "preview.png", b"thumbnail"), ("output", "scene.mp4", b"film"), workflow=str(uuid.uuid4()))
+    config = write(site.gallery.parent / "workflows/main.json", {"id": WORKFLOW})
+    sources = write(site.gallery / "material-sources.json", {"output/a/shared.png": {}, "output/b/shared.png": None})
+    a, b = [register_executed_output(str(path), first.job) for path in first.media]
+    movie = register_executed_output(str(second.media[1]), second.job)
+    assert await media(a.id, movie.id, a.id) == 204
+    assert not any(p.exists() for p in [first.media[0], first.archives[0], second.media[1], *second.archives, second.run, second.marker])
+    assert all(p.exists() for p in [config, first.media[1], first.archives[1], first.version, second.version])
+    assert read(first.run)["images"][0]["subfolder"] == "b" and len(read(first.run)["images"]) == 1
+    assert read(sources) == {"output/b/shared.png": None}
+    assert second.job not in site.history
+    assert site.history[first.job]["outputs"]["11"]["images"] == [{"type": "output", "filename": "shared.png", "subfolder": "b"}]
+    with db.create_session() as session:
+        assert {r.id for r in session.query(Asset)} == {b.id}
+        assert {r.asset_id for r in session.query(AssetTag)} == {b.id}
+        assert {c.path for c in session.query(AssetContent)} == {str(first.media[1])}
+
+
+async def test_selected_assets_preserve_shared_files_and_previews_until_last_reference(site, media):
+    runs = [save(site, ("output", "scene.png", b"render")) for _ in range(2)]
+    path = runs[0].media[0]
+    preview = write(site.root / "previews" / ("2" * 64 + ".jpg"), b"preview")
+    first = register_executed_output(str(path), runs[0].job, {"filename": preview.name, "width": 1, "height": 1})
+    second = register_cached_output(str(path), runs[1].job)
+    assert await media(first.id) == 204
+    assert path.exists() and preview.exists() and not runs[0].run.exists() and runs[1].run.exists()
+    assert await media(second.id) == 204
+    assert not path.exists() and not preview.exists() and not runs[1].run.exists()
+    assert not site.history
+    with db.create_session() as session:
+        assert session.query(Asset).count() == session.query(AssetContent).count() == 0
+
+
+async def test_selected_assets_include_scanned_files_from_multiple_pages(site, media):
+    items = [write(site.root / "output" / f"page-{i}.png", b"frame") for i in range(1471)]
+    items.append(write(site.root / "input/source.png", b"source"))
+    with db.create_write_session() as session:
+        ids = []
+        for path in items:
+            stat = path.stat()
+            content = create_content(session, str(path), size_bytes=stat.st_size, mtime_ns=stat.st_mtime_ns)
+            ids.append(create_record(session, content.id, path.name, tags=[path.parent.name]).id)
+        session.commit()
+    assert await media(*ids) == 204
+    assert all(not path.exists() for path in items)
+    with db.create_session() as session:
+        assert session.query(Asset).count() == session.query(AssetContent).count() == 0
+
+
+async def test_selected_asset_purges_its_scanned_copy_but_retains_same_name_elsewhere(site, media):
+    batch = save(site, ("output", "album/scene.png", b"selected"), ("output", "movie/scene.png", b"keep"))
+    site.history.clear()
+    path = batch.media[0]
+    with db.create_write_session() as session:
+        content = create_content(session, str(path), size_bytes=path.stat().st_size, mtime_ns=path.stat().st_mtime_ns)
+        selected = create_record(session, content.id, path.name, tags=["output"]).id
+        session.commit()
+    assert await media(selected) == 204
+    assert not path.exists() and not batch.archives[0].exists()
+    assert batch.media[1].read_bytes() == batch.archives[1].read_bytes() == b"keep"
+    assert [image["subfolder"] for image in read(batch.run)["images"]] == ["movie"]
+
+
+async def test_selected_deletion_keeps_another_record_for_the_same_job(site, media):
+    run = save(site, ("output", "a.png", b"a"))
+    first = register_executed_output(str(run.media[0]), run.job)
+    with db.create_write_session() as session:
+        second = create_record(session, first.content_id, "renamed.png", job_id=run.job, tags=["output"]).id
+        session.commit()
+    assert await media(first.id) == 204
+    assert run.job in site.history and run.run.exists() and run.archives[0].exists() and run.media[0].exists()
+    assert await media(second) == 204
+    assert run.job not in site.history and not run.run.exists()
+    assert not run.archives[0].exists() and not run.media[0].exists()
+
+
+async def test_selected_deletion_preserves_a_separately_indexed_preview(site, media):
+    run = save(site, ("temp", "preview.png", b"preview"), ("output", "saved.png", b"image"))
+    preview, saved = [register_executed_output(str(path), run.job) for path in run.media]
+    assert await media(saved.id) == 204
+    assert run.media[0].is_file() and run.archives[0].is_file()
+    assert [entry["type"] for entry in read(run.run)["images"]] == ["temp"]
+    assert set(site.history[run.job]["outputs"]) == {"2"}
+    assert await media(preview.id) == 204
+    assert not run.run.exists() and not run.media[0].exists() and run.job not in site.history
+
+
+async def test_selected_deletion_only_accepts_json_asset_ids(site, media):
+    item = save(site, ("output", "a.png", b"a"))
+    asset = register_executed_output(str(item.media[0]), item.job)
+    endpoint = "/assets/delete-selected"
+    assert (await site.client.post(endpoint, data=json.dumps({"asset_ids": [asset.id]}))).status == 400
+    assert (await site.client.post(endpoint, json={"asset_ids": [asset.id], "path": "other.png"})).status == 400
+    assert await media() == 400
+    assert item.run.exists() and item.media[0].exists() and item.archives[0].exists()
+
+
+@pytest.mark.parametrize("cause,status", [
+    ("unknown", 409), ("replaced", 409), ("symlink", 409), ("shared", 409),
+    ("bad_path", 400), ("model", 403), ("multi_user", 403), ("disabled", 503), ("commit", 500)
+])
+async def test_selected_assets_reject_unsafe_batches_without_partial_deletion(site, media, monkeypatch, cause, status):
+    run = save(site, ("output", "work.png", b"selected"))
+    first = register_executed_output(str(run.media[0]), run.job)
+    other = write(site.root / "output/b.png", b"also selected")
+    second = register_executed_output(str(other), str(uuid.uuid4()))
+    target = second.id
+    if cause == "unknown":
+        target = str(uuid.uuid4())
+    if cause == "replaced":
+        other.write_bytes(b"replacement")
+    if cause == "symlink":
+        other.unlink()
+        other.symlink_to(run.media[0])
+    if cause == "shared":
+        unselected = save(site, ("output", "third.png", b"frame"))
+        data = read(unselected.run)
+        data["prompt"]["22"] = {"inputs": {"image": "b.png [output]"}}
+        write(unselected.run, data)
+    if cause == "bad_path":
+        target = "../output/b.png"
+    if cause == "model":
+        with db.create_write_session() as session:
+            target = create_record(session, second.content_id, "model", tags=["models"]).id
+            session.commit()
+    if cause == "multi_user":
+        monkeypatch.setattr(db.args, "multi_user", True)
+    if cause == "disabled":
+        monkeypatch.setattr(db.args, "disable_assets", True)
+    if cause == "commit":
+        def fail(session):
+            raise OSError("test rollback")
+        monkeypatch.setattr(db.WriteSession.class_, "commit", fail)
+    before = {p: p.read_bytes() for p in [run.run, run.marker, *run.archives, *run.media, other]}
+    assert await media(first.id, target) == status
+    assert before == {p: p.read_bytes() for p in before}
+    assert run.job in site.history
+    with db.create_session() as session:
+        assert session.get(Asset, first.id) and session.get(Asset, second.id)
