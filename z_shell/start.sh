@@ -6,5 +6,6 @@ cd /work/wp/ComfyUI
   --port 7676 \
   --force-output-rerun \
   --enable-assets \
+  --max-concurrent-workflows 4 \
   --models-directory /data/ai_models/comfyui-video
 
