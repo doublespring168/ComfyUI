@@ -5,8 +5,10 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
+import uuid
 from collections import defaultdict
 from contextlib import ExitStack
 from pathlib import Path
@@ -578,9 +580,9 @@ def _square_artwork(profile, workflow_id, filename):
         return None
 
 
-def _latest_artworks(profile):
+def _latest_artworks(profile, excluded=()):
     for directory in (profile / "workflow-works").glob("*"):
-        if not UUID.fullmatch(directory.name) or directory.is_symlink():
+        if directory.name in excluded or not UUID.fullmatch(directory.name) or directory.is_symlink():
             continue
         names = [p.name for p in directory.glob("images/*")]
         names.extend(p.stem for p in directory.glob("videos/*.json"))
@@ -603,6 +605,80 @@ def _workflow_paths(profile):
     return paths
 
 
+def _workflow_source(profile, workflow_id, key):
+    root = profile / "workflows"
+    if key:
+        if Path(key).is_absolute() or ".." in Path(key).parts or not key.endswith(".json"):
+            raise ValueError("Invalid workflow path")
+        path = _checked(profile.parent, root / key)
+        if path.is_file() and str(_read(path).get("id")).lower() == workflow_id:
+            return path
+    current = _workflow_paths(profile).get(workflow_id)
+    return root / current if current else None
+
+
+def _copy_reference(profile, workflow_id, version, filename, rollback):
+    match = ARTWORK.fullmatch(filename)
+    if not match or match[3] != version or Path(filename).suffix in VIDEO:
+        return False
+    gallery = profile / "workflow-works" / workflow_id
+    source = _checked(profile.parent, gallery / "images" / filename)
+    inputs = Path(folder_paths.get_input_directory()).absolute()
+    target = _checked(inputs, inputs / "workflow-references" / workflow_id / filename)
+    if target.is_file():
+        return filecmp.cmp(source, target, shallow=False)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+        staged = Path(directory) / "image"
+        shutil.copyfile(source, staged)
+        with Image.open(staged) as image:
+            image.verify()
+        os.link(staged, target)
+        rollback.callback(target.unlink, missing_ok=True)
+    return True
+
+
+def _fork_workflow(profile, workflow_id, body):
+    workflow = body.get("workflow")
+    version = body.get("versionId")
+    key = body.get("workflowPath", "")
+    reference = body.get("referenceFilename")
+    reserved = body.get("reservedPaths", [])
+    if (not isinstance(workflow, dict) or not isinstance(workflow.get("nodes"), list)
+            or str(workflow.get("id", workflow_id)).lower() != workflow_id
+            or not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version)
+            or not isinstance(key, str) or not isinstance(reserved, list) or not all(isinstance(p, str) for p in reserved)):
+        raise ValueError("Invalid workflow data")
+    source = _workflow_source(profile, workflow_id, key)
+    if not source:
+        return web.Response(status=409)
+    name = f"{source.stem}-V-{version[:8].upper()}"
+    data = {**workflow, "id": str(uuid.uuid4()), "revision": 0}
+    with ExitStack() as rollback, tempfile.TemporaryDirectory(dir=source.parent) as directory:
+        staged = Path(directory) / "workflow"
+        staged.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        if reference is not None:
+            try:
+                if not isinstance(reference, str) or not _copy_reference(profile, workflow_id, version, reference, rollback):
+                    return web.Response(status=422)
+            except (OSError, ValueError, Image.DecompressionBombError):
+                return web.Response(status=422)
+        index = 1
+        while True:
+            suffix = "" if index == 1 else f" ({index})"
+            target = source.with_name(f"{name}{suffix}.json")
+            index += 1
+            path = target.relative_to(profile).as_posix()
+            if path in reserved:
+                continue
+            try:
+                os.link(staged, target)
+            except FileExistsError:
+                continue
+            rollback.pop_all()
+            return web.json_response({"path": path}, status=201)
+
+
 def list_square(profile, workflow_id=None):
     with workflow_square.stars(profile, _latest_artworks(profile)) as connection:
         query = "SELECT workflow_id, filename FROM workflow_square WHERE profile=?"
@@ -617,6 +693,17 @@ def list_square(profile, workflow_id=None):
         for item in items:
             item["workflowPath"] = paths.get(item["workflowId"], "")
     return items
+
+
+def _sync_square(profile):
+    with workflow_square.stars(profile, ()) as connection:
+        visible = set()
+        records = connection.execute("SELECT workflow_id, filename FROM workflow_square WHERE profile=?", (profile.name,))
+        for workflow, name in records:
+            if workflow not in visible and _square_artwork(profile, workflow, name):
+                visible.add(workflow)
+        additions = ((profile.name, workflow, name) for workflow, name in _latest_artworks(profile, visible))
+        return connection.executemany("INSERT OR IGNORE INTO workflow_square VALUES (?, ?, ?)", additions).rowcount
 
 
 def _set_star(profile, workflow_id, filename, starred):
@@ -649,20 +736,47 @@ def add_routes(routes, users, queue):
     lock = asyncio.Lock()
     previews = asyncio.Semaphore(3)
 
+    def request_profile(request):
+        try:
+            user = users.get_request_user_filepath(request, None, create_dir=False)
+        except KeyError:
+            return None
+        if not user:
+            return None
+        profile = Path(user).absolute()
+        if profile.is_symlink() or profile.parent != Path(folder_paths.get_user_directory()).absolute():
+            return None
+        return profile
+
+    @routes.post("/workflow-works/{workflow_id}/fork")
+    async def fork(request):
+        profile = request_profile(request)
+        if not profile:
+            return web.Response(status=403)
+        workflow_id = request.match_info["workflow_id"]
+        if not UUID.fullmatch(workflow_id) or request.content_type != "application/json":
+            return web.Response(status=400)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                return web.Response(status=400)
+            async with lock:
+                return await asyncio.to_thread(_fork_workflow, profile, workflow_id, body)
+        except (ValueError, RecursionError):
+            return web.Response(status=400)
+        except OSError:
+            logging.exception("Failed to create workflow from artwork")
+            return web.Response(status=500)
+
     @routes.get("/workflow-square")
+    @routes.post("/workflow-square/sync")
     @routes.get("/workflow-square/{workflow_id}")
     @routes.put("/workflow-square/{workflow_id}/{filename}")
     @routes.delete("/workflow-square/{workflow_id}/{filename}")
     @routes.get("/workflow-square/{workflow_id}/{filename}/thumbnail")
     async def square(request):
-        try:
-            user = users.get_request_user_filepath(request, None, create_dir=False)
-        except KeyError:
-            return web.Response(status=403)
-        if not user:
-            return web.Response(status=403)
-        profile = Path(user).absolute()
-        if profile.is_symlink() or profile.parent != Path(folder_paths.get_user_directory()).absolute():
+        profile = request_profile(request)
+        if not profile:
             return web.Response(status=403)
         workflow_id = request.match_info.get("workflow_id")
         filename = request.match_info.get("filename")
@@ -677,6 +791,9 @@ def add_routes(routes, users, queue):
                 return web.Response(body=data, content_type="image/webp",
                                     headers={"Cache-Control": "private, max-age=3600", "Vary": "Comfy-User"})
             async with lock:
+                if request.method == "POST":
+                    added = await asyncio.to_thread(_sync_square, profile)
+                    return web.json_response({"added": added})
                 if filename:
                     changed = await asyncio.to_thread(_set_star, profile, workflow_id, filename, request.method == "PUT")
                     return web.Response(status=204 if changed else 404)

@@ -560,6 +560,7 @@ async def test_selected_assets_reject_unsafe_batches_without_partial_deletion(si
 
 SQUARE = "/workflow-square"
 STARS = f"{SQUARE}/{WORKFLOW}"
+SYNC = f"{SQUARE}/sync"
 
 
 @pytest.fixture
@@ -567,6 +568,84 @@ def png():
     stream = io.BytesIO()
     Image.new("RGB", (480, 960), "teal").save(stream, format="PNG")
     return stream.getvalue()
+
+
+FORK = f"/workflow-works/{WORKFLOW}/fork"
+
+
+async def test_fork_preserves_preview_graph_under_moved_workflow_and_skips_reserved_names(site):
+    source = write(site.gallery.parent / "workflows/海报/测试.1.json", {"id": WORKFLOW.upper(), "nodes": []})
+    old = write(site.gallery.parent / "workflows/old.json", {"id": str(uuid.uuid4())})
+    existing = write(source.with_name("测试.1-V-AAAAAAAA.json"), b"existing")
+    graph = {"id": WORKFLOW, "nodes": [{"type": "LoadImage", "widgets_values": ["origin.png"]}], "revision": 12}
+    body = dict(workflow=graph, workflowPath=old.name, versionId=VERSION, reservedPaths=["workflows/海报/测试.1-V-AAAAAAAA (2).json"])
+    responses = await asyncio.gather(site.client.post(FORK, json=body), site.client.post(FORK, json=body))
+    assert [r.status for r in responses] == [201, 201]
+    created = sorted([(await r.json())["path"] for r in responses])
+    assert created == ["workflows/海报/测试.1-V-AAAAAAAA (3).json", "workflows/海报/测试.1-V-AAAAAAAA (4).json"]
+    copies = [read(site.gallery.parent / name) for name in created]
+    assert len({WORKFLOW, *(str(uuid.UUID(copy["id"])) for copy in copies)}) == 3
+    for copy in copies:
+        assert copy == {**graph, "id": copy["id"], "revision": 0}
+    assert read(source) == {"id": WORKFLOW.upper(), "nodes": []}
+    assert existing.read_bytes() == b"existing"
+
+
+async def test_fork_copies_archived_image_once_and_preserves_changed_input(site, png):
+    work = save(site, ("output", "result.png", png))
+    work.media[0].unlink()
+    name = work.archives[0].name
+    ref = f"workflow-references/{WORKFLOW}/{name}"
+    target = site.root / "input" / ref
+    source = write(site.gallery.parent / "workflows/Photos/test.json", {"id": WORKFLOW})
+    write(site.gallery.parent / "workflows/Another.json", {"id": WORKFLOW})
+    graph = {"nodes": [{"type": "LoadImage", "widgets_values": [ref]}]}
+    body = dict(workflow=graph, versionId=VERSION, workflowPath="Photos/test.json", referenceFilename=name)
+    first = await site.client.post(FORK, json=body)
+    assert first.status == 201
+    assert await first.json() == {"path": "workflows/Photos/test-V-AAAAAAAA.json"}
+    assert read(source.with_name("test-V-AAAAAAAA.json"))["nodes"] == graph["nodes"]
+    assert target.read_bytes() == png
+    assert (await site.client.post(FORK, json=body)).status == 201
+    target.write_bytes(b"changed")
+    assert (await site.client.post(FORK, json=body)).status == 422
+    assert target.read_bytes() == b"changed"
+    assert len(list(source.parent.glob("*.json"))) == 3
+
+
+@pytest.mark.parametrize("problem", ["wrong_version", "video", "symlink", "bad_image", "traversal"])
+async def test_fork_rejects_unsafe_references_without_writing_workflow(site, png, problem):
+    work = save(site, ("output", "result.png", png))
+    archive = work.archives[0]
+    name = archive.name
+    source = write(site.gallery.parent / "workflows/example.json", {"id": WORKFLOW})
+    if problem == "wrong_version":
+        name = name.replace(VERSION, "b" * 64)
+    elif problem == "video":
+        name = archive.with_suffix(".mp4").name
+    elif problem == "symlink":
+        archive.unlink()
+        archive.symlink_to(work.media[0])
+    elif problem == "bad_image":
+        archive.write_bytes(b"broken")
+    elif problem == "traversal":
+        name = "../images/" + name
+    body = dict(workflow={"nodes": []}, versionId=VERSION, referenceFilename=name)
+    assert (await site.client.post(FORK, json=body)).status == 422
+    assert list(source.parent.iterdir()) == [source]
+    assert not any((site.root / "input").rglob("*.png"))
+
+
+async def test_fork_never_writes_to_another_profile_or_missing_workflow(site, monkeypatch):
+    source = write(site.gallery.parent / "workflows/example.json", {"id": WORKFLOW})
+    body = dict(workflow={"nodes": []}, versionId=VERSION, workflowPath=source.name)
+    monkeypatch.setattr(db.args, "multi_user", True)
+    user = await (await site.client.post("/users", json={"username": "another"})).json()
+    headers = {"Comfy-User": user}
+    assert (await site.client.post(FORK, json=body, headers=headers)).status == 409
+    body["workflowPath"] = "../../default/workflows/example.json"
+    assert (await site.client.post(FORK, json=body, headers=headers)).status == 400
+    assert list(source.parent.iterdir()) == [source]
 
 
 async def test_square_defaults_to_latest_valid_artwork_per_workflow_and_tracks_moves(site, png):
@@ -611,6 +690,51 @@ async def test_square_empty_profile_initializes_only_once(site, png):
     name = work.archives[0].name
     assert (await site.client.put(f"{STARS}/{name}")).status == 204
     assert await (await site.client.get(STARS)).json() == {"filenames": [name]}
+
+
+async def test_square_sync_counts_first_use_once_across_concurrent_requests(site, png):
+    save(site, ("output", "older.png", png), created=10)
+    latest = save(site, ("output", "latest.png", png), created=20)
+    save(site, ("output", "broken.png", b"broken"), created=30)
+    save(site, ("temp", "hidden.png", png), workflow=str(uuid.uuid4()))
+    video = save(site, ("output", "video.mp4", b"video"), workflow=str(uuid.uuid4()), created=15)
+
+    responses = await asyncio.gather(site.client.post(SYNC), site.client.post(SYNC))
+    assert [response.status for response in responses] == [200, 200]
+    assert sorted([(await response.json())["added"] for response in responses]) == [0, 2]
+    items = (await (await site.client.get(SQUARE)).json())["items"]
+    assert [item["filename"] for item in items] == [latest.archives[0].name, video.archives[0].stem]
+
+
+async def test_square_sync_only_fills_workflows_without_visible_stars(site, png):
+    favorite = save(site, ("output", "favorite.png", png), created=10)
+    missing_id = str(uuid.uuid4())
+    missing = save(site, ("output", "missing.png", png), workflow=missing_id)
+    unstarred_id = str(uuid.uuid4())
+    unstarred = save(site, ("output", "unstarred.png", png), workflow=unstarred_id)
+    assert (await site.client.delete(f"{SQUARE}/{unstarred_id}/{unstarred.archives[0].name}")).status == 204
+    missing.archives[0].unlink()
+    save(site, ("output", "newer.png", png), created=40)
+    replacement = save(site, ("output", "replacement.png", png), workflow=missing_id, created=20)
+    latest = save(site, ("output", "latest.png", png), workflow=unstarred_id, created=130)
+
+    assert await (await site.client.post(SYNC)).json() == {"added": 2}
+    items = (await (await site.client.get(SQUARE)).json())["items"]
+    assert [item["filename"] for item in items] == [latest.archives[0].name, replacement.archives[0].name, favorite.archives[0].name]
+
+
+async def test_square_sync_only_changes_the_request_user(site, png, monkeypatch):
+    monkeypatch.setattr(db.args, "multi_user", True)
+    user = await (await site.client.post("/users", json={"username": "another"})).json()
+    assert await (await site.client.get(SQUARE)).json() == {"items": []}
+    save(site, ("output", "default.png", png))
+    work = save(site, ("output", "other.png", png), user=user)
+    headers = {"Comfy-User": user}
+
+    assert (await site.client.post(SYNC, headers={"Comfy-User": "unknown"})).status == 403
+    assert await (await site.client.post(SYNC, headers=headers)).json() == {"added": 1}
+    assert await (await site.client.get(STARS, headers=headers)).json() == {"filenames": [work.archives[0].name]}
+    assert await (await site.client.get(STARS)).json() == {"filenames": []}
 
 
 @pytest.mark.parametrize("bad", ["sibling", "nested_run", "nested_workflow", "timestamp", "not_object", "missing", "preview", "node"])
