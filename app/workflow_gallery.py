@@ -7,10 +7,12 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 
 from aiohttp import web
@@ -592,16 +594,26 @@ def _latest_artworks(profile, excluded=()):
                 break
 
 
-def _workflow_paths(profile):
+def _workflow_paths(profile, cache=None):
     root = profile / "workflows"
     paths = {}
+    current = {}
     for path in sorted(root.rglob("*.json")):
         try:
-            workflow_id = _read(_checked(profile.parent, path)).get("id")
+            if cache is None:
+                workflow_id = _read(_checked(profile.parent, path)).get("id")
+            else:
+                info = path.stat(follow_symlinks=False)
+                key = (path, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+                workflow_id = cache[key] if key in cache else _read(_checked(profile.parent, path)).get("id")
+                current[key] = workflow_id if isinstance(workflow_id, str) else None
         except (ValueError, OSError):
             continue
         if isinstance(workflow_id, str) and UUID.fullmatch(workflow_id.lower()):
             paths.setdefault(workflow_id.lower(), path.relative_to(root).as_posix())
+    if cache is not None:
+        cache.clear()
+        cache.update(current)
     return paths
 
 
@@ -679,13 +691,16 @@ def _fork_workflow(profile, workflow_id, body):
             return web.json_response({"path": path}, status=201)
 
 
-def list_square(profile, workflow_id=None):
+def _square_records(profile, workflow_id=None):
     with workflow_square.stars(profile, _latest_artworks(profile)) as connection:
         query = "SELECT workflow_id, filename FROM workflow_square WHERE profile=?"
         if workflow_id:
-            records = connection.execute(query + " AND workflow_id=?", (profile.name, workflow_id)).fetchall()
-        else:
-            records = connection.execute(query, (profile.name,)).fetchall()
+            return connection.execute(query + " AND workflow_id=?", (profile.name, workflow_id)).fetchall()
+        return connection.execute(query, (profile.name,)).fetchall()
+
+
+def list_square(profile, workflow_id=None):
+    records = _square_records(profile, workflow_id)
     items = [item for workflow, name in records if (item := _square_artwork(profile, workflow, name))]
     items.sort(key=lambda item: _artwork_order(item["filename"]))
     if items and not workflow_id:
@@ -693,6 +708,63 @@ def list_square(profile, workflow_id=None):
         for item in items:
             item["workflowPath"] = paths.get(item["workflowId"], "")
     return items
+
+
+def _has_square_files(profile, workflow, filename):
+    match = ARTWORK.fullmatch(filename)
+    if not UUID.fullmatch(workflow) or not match or match[4] == "temp":
+        return False
+    directory = profile / "workflow-works" / workflow
+    files = (_archive(directory, filename), directory / "runs" / (match[1] + ".json"),
+             directory / "versions" / (match[3] + ".json"))
+    try:
+        return all(stat.S_ISREG(path.stat(follow_symlinks=False).st_mode) for path in files)
+    except OSError:
+        return False
+
+
+class _SquarePages:
+    def __init__(self, profile):
+        self.profile = profile
+        self.workflow_files = {}
+        self.paths = {}
+        self.records = []
+        self.ordered = {}
+
+    def page(self, limit, offset, query, folder):
+        records = _square_records(self.profile)
+        if not offset or records != self.records:
+            self.paths = _workflow_paths(self.profile, self.workflow_files) if records else {}
+            invalid = set(self.records).difference(self.ordered) if offset else set()
+            candidates = (key for key in records if key not in invalid and _has_square_files(self.profile, *key))
+            self.ordered = dict.fromkeys(sorted(candidates, key=lambda key: _artwork_order(key[1])))
+            self.records = records
+
+        prefix = folder + "/" if folder else ""
+        matches = []
+        for workflow, filename in self.ordered:
+            path = self.paths.get(workflow, "")
+            if path.startswith(prefix) and query in path.rpartition("/")[2].removesuffix(".json").casefold():
+                matches.append((workflow, filename))
+
+        items = []
+        total = len(matches)
+        for workflow, filename in matches[offset:]:
+            item = _square_artwork(self.profile, workflow, filename)
+            if not item:
+                del self.ordered[workflow, filename]
+                total -= 1
+                continue
+            item["workflowPath"] = self.paths.get(workflow, "")
+            items.append(item)
+            if len(items) == limit:
+                break
+
+        result = dict(items=items, total=total, allTotal=len(self.ordered), hasMore=offset + len(items) < total)
+        if not offset:
+            counts = Counter(self.paths.get(workflow, "").rpartition("/")[0] for workflow, _ in self.ordered)
+            result["folders"] = [dict(path=path, count=count) for path, count in counts.items() if path]
+        return result
 
 
 def _sync_square(profile):
@@ -735,6 +807,7 @@ def _thumbnail(profile, workflow_id, filename):
 def add_routes(routes, users, queue):
     lock = asyncio.Lock()
     previews = asyncio.Semaphore(3)
+    pages = lru_cache(maxsize=8)(_SquarePages)
 
     def request_profile(request):
         try:
@@ -797,6 +870,19 @@ def add_routes(routes, users, queue):
                 if filename:
                     changed = await asyncio.to_thread(_set_star, profile, workflow_id, filename, request.method == "PUT")
                     return web.Response(status=204 if changed else 404)
+                params = request.query
+                if not workflow_id and params.keys() & {"limit", "offset", "q", "folder"}:
+                    try:
+                        limit = min(100, int(params.get("limit", "100")))
+                        offset = int(params.get("offset", "0"))
+                    except ValueError:
+                        return web.Response(status=400)
+                    if limit <= 0 or offset < 0:
+                        return web.Response(status=400)
+                    query = params.get("q", "").strip().casefold()
+                    folder = params.get("folder", "").rstrip("/")
+                    page = await asyncio.to_thread(pages(profile).page, limit, offset, query, folder)
+                    return web.json_response(page)
                 items = await asyncio.to_thread(list_square, profile, workflow_id)
             if workflow_id:
                 return web.json_response({"filenames": [item["filename"] for item in items]})

@@ -648,6 +648,69 @@ async def test_fork_never_writes_to_another_profile_or_missing_workflow(site, mo
     assert list(source.parent.iterdir()) == [source]
 
 
+async def test_square_pages_cap_results_and_open_only_the_requested_images(site, png, monkeypatch):
+    works = [save(site, ("output", f"{index}.png", png), workflow=str(uuid.uuid4()), created=index)
+             for index in range(103)]
+    assert (await (await site.client.post(SYNC)).json())["added"] == 103
+    works[3].archives[0].unlink()
+    opened = []
+    open_image = Image.open
+
+    def track(path):
+        opened.append(path)
+        return open_image(path)
+
+    monkeypatch.setattr(Image, "open", track)
+    first = await (await site.client.get(SQUARE, params={"limit": "999"})).json()
+    assert first["total"] == first["allTotal"] == 102 and first["hasMore"]
+    assert first["folders"] == []
+    assert len(first["items"]) == len(opened) == 100
+    second = await (await site.client.get(SQUARE, params={"offset": "100"})).json()
+    assert not second["hasMore"] and second["total"] == len(opened) == 102
+    assert [item["jobId"] for item in first["items"] + second["items"]] == [
+        work.job for work in reversed(works) if work is not works[3]
+    ]
+
+
+async def test_square_search_and_directory_totals_cover_all_pages_and_track_moves(site, png):
+    for index, path in enumerate(["Art/Winter", "Art/旅行/Sunrise.v2", "Artist/Sunrise", "Sunrise/Forest"]):
+        workflow_id = str(uuid.uuid4())
+        write(site.gallery.parent / ("workflows/" + path + ".json"), {"id": workflow_id})
+        save(site, ("output", f"{index}.png", png), workflow=workflow_id, created=index)
+    first = await (await site.client.get(SQUARE, params={"limit": "1"})).json()
+    assert first["items"][0]["workflowPath"] == "Sunrise/Forest.json"
+    filters = {"q": " SunRISe ", "folder": "Art", "limit": "1", "offset": "0"}
+    filtered = await (await site.client.get(SQUARE, params=filters)).json()
+    assert filtered["total"] == 1 and filtered["allTotal"] == 4 and not filtered["hasMore"]
+    assert [item["workflowPath"] for item in filtered["items"]] == ["Art/旅行/Sunrise.v2.json"]
+    assert {f["path"]: f["count"] for f in filtered["folders"]} == {"Art": 1, "Art/旅行": 1, "Artist": 1, "Sunrise": 1}
+    moved = site.gallery.parent / "workflows/Art/旅行/Sunrise.v2.json"
+    moved.rename(moved.parent.parent / "Dawn.json")
+    refreshed = await (await site.client.get(SQUARE, params=filters)).json()
+    assert refreshed["items"] == [] and refreshed["total"] == 0 and not refreshed["hasMore"]
+    assert {f["path"]: f["count"] for f in refreshed["folders"]} == {"Art": 2, "Artist": 1, "Sunrise": 1}
+
+
+async def test_square_pages_follow_unstarring_and_fill_holes_from_invalid_archives(site, png):
+    works = [save(site, ("output", f"{index}.png", png), workflow=str(uuid.uuid4()), created=index)
+             for index in range(5)]
+    assert (await (await site.client.post(SYNC)).json())["added"] == 5
+    works[4].archives[0].write_bytes(b"corrupt")
+    first = await (await site.client.get(SQUARE, params={"limit": "2"})).json()
+    assert [item["jobId"] for item in first["items"]] == [works[3].job, works[2].job]
+    assert first["total"] == 4 and first["hasMore"]
+    item = first["items"][0]
+    assert (await site.client.delete(f"{SQUARE}/{item['workflowId']}/{item['filename']}")).status == 204
+    second = await (await site.client.get(SQUARE, params={"limit": "2", "offset": "1"})).json()
+    assert [item["jobId"] for item in second["items"]] == [works[1].job, works[0].job]
+    assert second["total"] == 3 and not second["hasMore"]
+
+
+@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": -1}, {"offset": -1}, {"offset": "hello"}])
+async def test_square_rejects_invalid_pagination(site, params):
+    assert (await site.client.get(SQUARE, params=params)).status == 400
+
+
 async def test_square_defaults_to_latest_valid_artwork_per_workflow_and_tracks_moves(site, png):
     path = write(site.gallery.parent / "workflows/分类/示例.json", {"id": WORKFLOW.upper()})
     save(site, ("output", "old.png", png), created=45)
