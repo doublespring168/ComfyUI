@@ -2,6 +2,7 @@ import asyncio
 import bisect
 import itertools
 import logging
+import math
 import time
 import torch
 from typing import Sequence, Mapping, Dict
@@ -594,6 +595,7 @@ class RAMPressureCache(LRUCache):
 
         clean_list = []
         active_generation = self.active_generation()
+        log_age_weight = math.log(RAM_CACHE_OLD_WORKFLOW_OOM_MULTIPLIER)
 
         for key, cache_entry in self.cache.items():
             if not free_active and self.used_generation[key] >= active_generation:
@@ -601,8 +603,6 @@ class RAMPressureCache(LRUCache):
 
             if all_outputs_dynamic(cache_entry.outputs) and self.used_generation[key] >= active_generation:
                 continue
-
-            oom_score = RAM_CACHE_OLD_WORKFLOW_OOM_MULTIPLIER ** max(active_generation - self.used_generation[key], 0)
 
             ram_usage = RAM_CACHE_DEFAULT_RAM_USAGE
             oom_ram_usage = ram_usage
@@ -641,7 +641,8 @@ class RAMPressureCache(LRUCache):
             if not sizing_failed and ram_usage < min_entry_size:
                 continue
 
-            oom_score *= oom_ram_usage
+            age = max(active_generation - self.used_generation[key], 0)
+            oom_score = math.log(oom_ram_usage) + age * log_age_weight
             #In the case where we have no information on the node ram usage at all,
             #break OOM score ties on the last touch timestamp (pure LRU)
             bisect.insort(clean_list, (oom_score, self.timestamps[key], key, ram_usage))
