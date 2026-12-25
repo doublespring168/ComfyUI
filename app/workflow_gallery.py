@@ -1,17 +1,21 @@
 import asyncio
 import filecmp
+import io
 import json
 import logging
 import os
 import re
+import sqlite3
 import tempfile
 from collections import defaultdict
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from pathlib import Path
 
 from aiohttp import web
+from PIL import Image, ImageOps
 
 import folder_paths
+from app import workflow_square
 from app.database import db
 
 if db.dependencies_available():
@@ -38,7 +42,10 @@ def _checked(root, path):
 
 
 def _read(path):
-    data = json.loads(path.read_bytes())
+    try:
+        data = json.loads(path.read_bytes())
+    except RecursionError as error:
+        raise ValueError("Gallery record nested too deeply") from error
     if not isinstance(data, dict):
         raise ValueError("Invalid gallery record")
     return data
@@ -54,7 +61,10 @@ def _kind(run, entry):
             raise ValueError("Invalid output type")
         return kind
 
-    # Older archives didn't record the output type. Match the gallery's legacy filter.
+    return _legacy_kind(run, entry)
+
+
+def _legacy_kind(run, entry):
     node = run.get("prompt", {}).get(entry["nodeId"], {}).get("class_type")
     if node in ("PreviewImage", "ImageCropV2") or (node != "SaveImage" and entry["originalFilename"].lower().startswith("comfyui_temp_")):
         return "temp"
@@ -88,10 +98,15 @@ def _media_path(kind, name, subfolder):
     return Path(folder_paths.get_directory_by_type(kind)).absolute() / folder / name
 
 
-def _original(entry, archive, kind, history, assets, legacy):
+def _original_name(entry):
     name = entry["originalFilename"]
     if not isinstance(name, str) or any(c in name for c in "/\\:\x00") or Path(name).suffix.lower() != Path(entry["filename"]).suffix:
         raise ValueError("Invalid original filename")
+    return name
+
+
+def _original(entry, archive, kind, history, assets, legacy):
+    name = _original_name(entry)
     base = Path(folder_paths.get_directory_by_type(kind)).absolute()
     subfolder = entry.get("subfolder")
     if archive.suffix == ".json":
@@ -114,7 +129,6 @@ def _original(entry, archive, kind, history, assets, legacy):
     if len(candidates) == 1:
         return _checked(base, next(iter(candidates)))
     if not candidates:
-        # Old image records lack subfolders. A basename alone cannot identify an original.
         if kind not in legacy:
             index = defaultdict(list)
             for parent, _, files in os.walk(base):
@@ -364,7 +378,7 @@ def _delete(profile, workflow_id, selection, queue):
             if kind in ("output", "temp") and item["filename"] in names:
                 shared.add(_media_path(kind, item["filename"], item.get("subfolder", "")))
 
-    with db.create_write_session() if db.can_create_session() else nullcontext() as session:
+    with workflow_square.deletion_session() as (session, square):
         if session is not None:
             keep, previews = delete_job_outputs(
                 session, {job: {str(p) for p in paths} for job, paths in job_paths.items()}, {str(p) for p in verified - shared},
@@ -375,7 +389,8 @@ def _delete(profile, workflow_id, selection, queue):
         removed = verified - shared
         files.update(removed & expected.keys())
         _remove_sources(users, directory.parent, {path: originals[path] for path in removed}, updates, expected)
-        _apply_changes(files, updates, session, expected)
+        workflow_square.remove_archives(square, profile, files)
+        _apply_changes(files, updates, session or square, expected)
 
     with queue.mutex:
         for job_id, updated in updated_jobs.items():
@@ -471,7 +486,7 @@ def _delete_selected(profile, asset_ids, queue):
     users = Path(folder_paths.get_user_directory()).absolute()
     gallery = profile / "workflow-works"
     expected = {}
-    with db.create_write_session() as session:
+    with workflow_square.deletion_session() as (session, square):
         selection = delete_selected_media(session, asset_ids)
         originals = {}
         for kind, path in selection.jobs:
@@ -503,6 +518,7 @@ def _delete_selected(profile, asset_ids, queue):
                     kind = item.get("type", "output")
                     if kind in ("output", "temp") and _media_path(kind, item["filename"], item.get("subfolder", "")) in selection.exclusive:
                         raise ValueError("Other history item uses this file")
+            workflow_square.remove_archives(square, profile, files)
             _apply_changes(files, updates, session, expected)
             for job_id, job in changed.items():
                 if job is None:
@@ -511,8 +527,166 @@ def _delete_selected(profile, asset_ids, queue):
                     queue.history[job_id] = job
 
 
+def _artwork_order(filename):
+    created = int(filename.split("_", 2)[1])
+    natural = tuple(int(p) if i % 2 else p for i, p in enumerate(re.split(r"([0-9]+)", filename)))
+    return -created, natural
+
+
+def _square_artwork(profile, workflow_id, filename):
+    if not isinstance(workflow_id, str) or not isinstance(filename, str):
+        return None
+    match = ARTWORK.fullmatch(filename)
+    if not UUID.fullmatch(workflow_id) or not match or match[4] == "temp":
+        return None
+    users = profile.parent
+    directory = profile / "workflow-works" / workflow_id
+    try:
+        version = _checked(users, directory / "versions" / (match[3] + ".json"))
+        if not version.is_file():
+            return None
+        run = _read(_checked(users, directory / "runs" / (match[1] + ".json")))
+        if run["workflow"].get("id", workflow_id).lower() != workflow_id or not isinstance(run["createdAt"], int):
+            return None
+        entries = [entry for entry in run["images"] if isinstance(entry, dict) and entry.get("filename") == filename]
+        if len(entries) != 1:
+            return None
+        entry = entries[0]
+        if not isinstance(entry.get("nodeId"), str) or _kind(run, entry) != "output":
+            return None
+        if not match[4] and (Path(filename).suffix in VIDEO or _legacy_kind(run, entry) != "output"):
+            return None
+        path = _checked(users, _archive(directory, filename))
+        item = dict(workflowId=workflow_id, filename=filename, jobId=match[1], versionId=match[3], createdAt=run["createdAt"])
+        if path.suffix == ".json":
+            video = _original(entry, path, "output", None, {}, {})
+            if not video.is_file() or not video.stat().st_size:
+                return None
+        else:
+            _media_path("output", _original_name(entry), entry.get("subfolder", ""))
+            with Image.open(path) as image:
+                if image.format not in ("PNG", "WEBP", "JPEG", "GIF", "AVIF", "BMP", "TIFF"):
+                    return None
+                width, height = image.size
+                if width <= 0 or height <= 0:
+                    return None
+                if ("exif" in image.info or image.format == "TIFF") and image.getexif().get(274) in (5, 6, 7, 8):
+                    width, height = height, width
+                item.update(width=width, height=height)
+        return item
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, Image.DecompressionBombError):
+        return None
+
+
+def _latest_artworks(profile):
+    for directory in (profile / "workflow-works").glob("*"):
+        if not UUID.fullmatch(directory.name) or directory.is_symlink():
+            continue
+        names = [p.name for p in directory.glob("images/*")]
+        names.extend(p.stem for p in directory.glob("videos/*.json"))
+        for name in sorted(filter(ARTWORK.fullmatch, names), key=_artwork_order):
+            if _square_artwork(profile, directory.name, name):
+                yield directory.name, name
+                break
+
+
+def _workflow_paths(profile):
+    root = profile / "workflows"
+    paths = {}
+    for path in sorted(root.rglob("*.json")):
+        try:
+            workflow_id = _read(_checked(profile.parent, path)).get("id")
+        except (ValueError, OSError):
+            continue
+        if isinstance(workflow_id, str) and UUID.fullmatch(workflow_id.lower()):
+            paths.setdefault(workflow_id.lower(), path.relative_to(root).as_posix())
+    return paths
+
+
+def list_square(profile, workflow_id=None):
+    with workflow_square.stars(profile, _latest_artworks(profile)) as connection:
+        query = "SELECT workflow_id, filename FROM workflow_square WHERE profile=?"
+        if workflow_id:
+            records = connection.execute(query + " AND workflow_id=?", (profile.name, workflow_id)).fetchall()
+        else:
+            records = connection.execute(query, (profile.name,)).fetchall()
+    items = [item for workflow, name in records if (item := _square_artwork(profile, workflow, name))]
+    items.sort(key=lambda item: _artwork_order(item["filename"]))
+    if items and not workflow_id:
+        paths = _workflow_paths(profile)
+        for item in items:
+            item["workflowPath"] = paths.get(item["workflowId"], "")
+    return items
+
+
+def _set_star(profile, workflow_id, filename, starred):
+    with workflow_square.stars(profile, _latest_artworks(profile)) as connection:
+        key = (profile.name, workflow_id, filename)
+        if starred:
+            if not _square_artwork(profile, workflow_id, filename):
+                return False
+            connection.execute("INSERT OR IGNORE INTO workflow_square VALUES (?, ?, ?)", key)
+        else:
+            connection.execute("DELETE FROM workflow_square WHERE profile=? AND workflow_id=? AND filename=?", key)
+    return True
+
+
+def _thumbnail(profile, workflow_id, filename):
+    if Path(filename).suffix in VIDEO or not _square_artwork(profile, workflow_id, filename):
+        return None
+    try:
+        path = _checked(profile.parent, _archive(profile / "workflow-works" / workflow_id, filename))
+        with Image.open(path) as image:
+            image.thumbnail((512, 512), Image.Resampling.LANCZOS)
+            data = io.BytesIO()
+            ImageOps.exif_transpose(image).save(data, format="WEBP", quality=82)
+            return data.getvalue()
+    except (ValueError, OSError, Image.DecompressionBombError):
+        return None
+
+
 def add_routes(routes, users, queue):
     lock = asyncio.Lock()
+    previews = asyncio.Semaphore(3)
+
+    @routes.get("/workflow-square")
+    @routes.get("/workflow-square/{workflow_id}")
+    @routes.put("/workflow-square/{workflow_id}/{filename}")
+    @routes.delete("/workflow-square/{workflow_id}/{filename}")
+    @routes.get("/workflow-square/{workflow_id}/{filename}/thumbnail")
+    async def square(request):
+        try:
+            user = users.get_request_user_filepath(request, None, create_dir=False)
+        except KeyError:
+            return web.Response(status=403)
+        if not user:
+            return web.Response(status=403)
+        profile = Path(user).absolute()
+        if profile.is_symlink() or profile.parent != Path(folder_paths.get_user_directory()).absolute():
+            return web.Response(status=403)
+        workflow_id = request.match_info.get("workflow_id")
+        filename = request.match_info.get("filename")
+        if (workflow_id and not UUID.fullmatch(workflow_id)) or (filename and not ARTWORK.fullmatch(filename)):
+            return web.Response(status=400)
+        try:
+            if filename and request.method in ("GET", "HEAD"):
+                async with previews:
+                    data = await asyncio.to_thread(_thumbnail, profile, workflow_id, filename)
+                if not data:
+                    return web.Response(status=404)
+                return web.Response(body=data, content_type="image/webp",
+                                    headers={"Cache-Control": "private, max-age=3600", "Vary": "Comfy-User"})
+            async with lock:
+                if filename:
+                    changed = await asyncio.to_thread(_set_star, profile, workflow_id, filename, request.method == "PUT")
+                    return web.Response(status=204 if changed else 404)
+                items = await asyncio.to_thread(list_square, profile, workflow_id)
+            if workflow_id:
+                return web.json_response({"filenames": [item["filename"] for item in items]})
+            return web.json_response({"items": items})
+        except (OSError, sqlite3.Error):
+            logging.exception("Failed to access workflow square")
+            return web.Response(status=500)
 
     @routes.post("/assets/delete-selected")
     async def delete_selected(request):
@@ -541,7 +715,7 @@ def add_routes(routes, users, queue):
             return web.Response(status=403)
         except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
             return web.Response(status=409, text="Missing, changed or shared media")
-        except OSError:
+        except (OSError, sqlite3.Error):
             logging.exception("Failed to delete selected media")
             return web.Response(status=500)
         return web.Response(status=204)
@@ -580,7 +754,7 @@ def add_routes(routes, users, queue):
                 await asyncio.to_thread(_delete, Path(profile).absolute(), workflow_id, selection, queue)
         except (ValueError, KeyError, TypeError, AttributeError, FileNotFoundError):
             return web.Response(status=409, text="Invalid or conflicting artwork records")
-        except OSError:
+        except (OSError, sqlite3.Error):
             logging.exception("Failed to delete artwork")
             return web.Response(status=500)
         return web.Response(status=204)

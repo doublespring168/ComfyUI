@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import threading
 import uuid
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from PIL import Image
 
 import folder_paths
 from app import workflow_gallery
@@ -50,12 +52,12 @@ async def site(tmp_path, monkeypatch, aiohttp_client):
     return SimpleNamespace(root=tmp_path, client=client, history=history, gallery=tmp_path / "user/default/workflow-works")
 
 
-def save(site, *outputs, workflow=WORKFLOW, user="default", legacy=False, job_id=None, version=VERSION):
+def save(site, *outputs, workflow=WORKFLOW, user="default", legacy=False, job_id=None, version=VERSION, created=123):
     job_id = job_id or str(uuid.uuid4())
     gallery = site.root / "user" / user / "workflow-works"
     folder = gallery / workflow
     config = {"id": workflow}
-    run = {"jobId": job_id, "versionId": version, "createdAt": 123, "workflow": config, "images": [], "prompt": {}}
+    run = {"jobId": job_id, "versionId": version, "createdAt": created, "workflow": config, "images": [], "prompt": {}}
     archives = []
     urls = []
     media = []
@@ -64,7 +66,7 @@ def save(site, *outputs, workflow=WORKFLOW, user="default", legacy=False, job_id
         path = write(site.root / kind / relative, content)
         media.append(path)
         node = "2" if kind == "temp" else "11"
-        name = f"{job_id}_123_{version}_{index}" + ("" if legacy else "_" + kind) + path.suffix
+        name = f"{job_id}_{created}_{version}_{index}" + ("" if legacy else "_" + kind) + path.suffix
         urls.append(f"/userdata/workflow-works/{workflow}/{name}")
         ref = {"filename": path.name, "subfolder": relative.rpartition("/")[0]}
         if path.suffix in workflow_gallery.VIDEO:
@@ -554,3 +556,182 @@ async def test_selected_assets_reject_unsafe_batches_without_partial_deletion(si
     assert run.job in site.history
     with db.create_session() as session:
         assert session.get(Asset, first.id) and session.get(Asset, second.id)
+
+
+SQUARE = "/workflow-square"
+STARS = f"{SQUARE}/{WORKFLOW}"
+
+
+@pytest.fixture
+def png():
+    stream = io.BytesIO()
+    Image.new("RGB", (480, 960), "teal").save(stream, format="PNG")
+    return stream.getvalue()
+
+
+async def test_square_defaults_to_latest_valid_artwork_per_workflow_and_tracks_moves(site, png):
+    path = write(site.gallery.parent / "workflows/分类/示例.json", {"id": WORKFLOW.upper()})
+    save(site, ("output", "old.png", png), created=45)
+    latest = save(site, ("temp", "preview.png", png), ("output", "latest.png", png), legacy=True, created=101)
+    save(site, ("output", "invalid.png", b"invalid"), created=102)
+    save(site, ("temp", "hidden.png", png), created=103)
+    other = str(uuid.uuid4())
+    video = save(site, ("output", "video.mp4", b"video"), workflow=other, created=88)
+    response = await site.client.get(SQUARE)
+    assert await response.json() == {"items": [
+        dict(workflowId=WORKFLOW, workflowPath="分类/示例.json", filename=latest.archives[1].name, jobId=latest.job,
+             versionId=VERSION, createdAt=101, width=480, height=960),
+        dict(workflowId=other, workflowPath="", filename=video.archives[0].stem, jobId=video.job,
+             versionId=VERSION, createdAt=88),
+    ]}
+    path.rename(path.parent.parent / "新名称.json")
+    save(site, ("output", "future.png", png), created=104)
+    items = (await (await site.client.get(SQUARE)).json())["items"]
+    assert [item["workflowPath"] for item in items] == ["新名称.json", ""]
+    assert items[0]["filename"] == latest.archives[1].name
+
+
+async def test_square_seeds_before_first_mutation_and_does_not_restore_removed_stars(site, png):
+    work = save(site, ("output", "first.png", png), ("output", "second.png", png))
+    first, second = (path.name for path in work.archives)
+    save(site, ("output", "older.png", png), created=111)
+    assert (await site.client.delete(f"{STARS}/{first}")).status == 204
+    assert (await site.client.delete(f"{STARS}/{first}")).status == 204
+    assert await (await site.client.get(STARS)).json() == {"filenames": []}
+    requests = await asyncio.gather(*(site.client.put(f"{STARS}/{second}") for _ in range(3)))
+    assert [response.status for response in requests] == [204, 204, 204]
+    assert await (await site.client.get(STARS)).json() == {"filenames": [second]}
+    assert all(p.is_file() for p in work.archives + work.media)
+
+
+async def test_square_empty_profile_initializes_only_once(site, png):
+    assert await (await site.client.get(SQUARE)).json() == {"items": []}
+    work = save(site, ("output", "first.png", png))
+    assert await (await site.client.get(STARS)).json() == {"filenames": []}
+    name = work.archives[0].name
+    assert (await site.client.put(f"{STARS}/{name}")).status == 204
+    assert await (await site.client.get(STARS)).json() == {"filenames": [name]}
+
+
+@pytest.mark.parametrize("bad", ["sibling", "nested_run", "nested_workflow", "timestamp", "not_object", "missing", "preview", "node"])
+async def test_square_keeps_valid_output_when_a_record_is_malformed_or_hidden(site, png, bad):
+    work = save(site, ("output", "valid.png", png), created=11)
+    extra = save(site, ("output", "extra.png", png), created=22, legacy=True)
+    record = read(extra.run)
+    nested = b"[" * 20000 + b"]" * 20000
+    if bad == "sibling":
+        write(work.run, {**read(work.run), "images": [None, *read(work.run)["images"]]})
+        extra.run.unlink()
+    if bad == "nested_run":
+        write(extra.run, nested)
+    if bad == "nested_workflow":
+        write(site.gallery.parent / "workflows/corrupt.json", nested)
+        extra.run.unlink()
+    if bad == "timestamp":
+        write(extra.run, {**record, "createdAt": "22"})
+    if bad == "node":
+        record["images"][0]["nodeId"] = 11
+        write(extra.run, record)
+    if bad == "not_object":
+        write(extra.run, [])
+    if bad == "missing":
+        extra.run.unlink()
+    if bad == "preview":
+        record["images"][0]["type"] = "output"
+        record["prompt"]["11"]["class_type"] = "PreviewImage"
+        write(extra.run, record)
+    response = await site.client.get(SQUARE)
+    assert response.status == 200
+    assert [item["filename"] for item in (await response.json())["items"]] == [work.archives[0].name]
+
+
+async def test_square_first_put_adds_to_all_workflow_defaults_in_natural_order(site, png):
+    older = save(site, ("output", "older.png", png), created=100)
+    work = save(site, *(("output", f"{index}.png", png) for index in range(11)))
+    other = str(uuid.uuid4())
+    more = save(site, ("output", "other.png", png), workflow=other, created=80)
+    assert (await site.client.put(f"{STARS}/{older.archives[0].name}")).status == 204
+    for index in (10, 2):
+        assert (await site.client.put(f"{STARS}/{work.archives[index].name}")).status == 204
+    items = (await (await site.client.get(SQUARE)).json())["items"]
+    assert [item["filename"] for item in items] == [
+        work.archives[0].name, work.archives[2].name, work.archives[10].name, older.archives[0].name, more.archives[0].name
+    ]
+
+
+async def test_square_and_thumbnails_are_scoped_to_the_request_user(site, png, monkeypatch):
+    work = save(site, ("output", "example.png", png))
+    name = work.archives[0].name
+    url = f"{STARS}/{name}"
+    monkeypatch.setattr(db.args, "multi_user", True)
+    user = await (await site.client.post("/users", json={"username": "another"})).json()
+    headers = {"Comfy-User": user}
+    assert (await site.client.get(SQUARE, headers={"Comfy-User": "__system"})).status == 403
+    assert (await site.client.get(SQUARE, headers={"Comfy-User": "unknown"})).status == 403
+    assert await (await site.client.get(STARS)).json() == {"filenames": [name]}
+    assert (await site.client.put(url, headers=headers)).status == 404
+    assert (await site.client.get(url + "/thumbnail", headers=headers)).status == 404
+    save(site, ("output", "example.png", png), user=user, job_id=work.job)
+    assert await (await site.client.get(STARS, headers=headers)).json() == {"filenames": []}
+    assert (await site.client.put(url, headers=headers)).status == 204
+    assert (await site.client.delete(url)).status == 204
+    assert await (await site.client.get(STARS, headers=headers)).json() == {"filenames": [name]}
+    assert await (await site.client.get(STARS)).json() == {"filenames": []}
+    preview = await site.client.get(url + "/thumbnail", headers=headers)
+    assert preview.content_type == "image/webp"
+    with Image.open(io.BytesIO(await preview.read())) as image:
+        assert image.size == (256, 512)
+
+
+@pytest.mark.parametrize("invalid", ["temp", "legacy_preview", "symlink", "missing_version", "bad_run", "wrong_workflow", "video_path"])
+async def test_square_skips_missing_unsafe_and_temporary_artwork(site, png, invalid):
+    if invalid == "video_path":
+        work = save(site, ("output", "scene.mp4", b"video"))
+        write(work.archives[0], {"filename": "scene.mp4", "subfolder": "../input"})
+    else:
+        kind = "temp" if invalid in ("temp", "legacy_preview") else "output"
+        work = save(site, (kind, "example.png", png), legacy=invalid == "legacy_preview")
+    if invalid == "missing_version":
+        work.version.unlink()
+    if invalid == "symlink":
+        work.archives[0].unlink()
+        work.archives[0].symlink_to(work.media[0])
+    if invalid == "wrong_workflow":
+        write(work.run, {**read(work.run), "workflow": {"id": str(uuid.uuid4())}})
+    if invalid == "bad_run":
+        work.run.write_bytes(b"{")
+    name = read(work.run)["images"][0]["filename"] if invalid != "bad_run" else work.archives[0].name
+    assert await (await site.client.get(SQUARE)).json() == {"items": []}
+    assert (await site.client.put(f"{STARS}/{name}")).status == 404
+    assert (await site.client.get(f"{STARS}/{name}/thumbnail")).status == 404
+
+
+async def test_square_deletion_with_assets_off_removes_the_link_instead_of_only_hiding_it(site, png):
+    work = save(site, ("output", "photo.png", png))
+    assert await (await site.client.get(STARS)).json() == {"filenames": [work.archives[0].name]}
+    assert (await site.client.delete(work.urls[0])).status == 204
+    save(site, ("output", "photo.png", png), job_id=work.job)
+    assert await (await site.client.get(STARS)).json() == {"filenames": []}
+
+
+@pytest.mark.parametrize("source", ["gallery", "media"])
+async def test_square_cleanup_commits_with_asset_deletion_and_rolls_back_on_error(site, media, png, source, monkeypatch):
+    work = save(site, ("output", "photo.png", png))
+    asset = register_executed_output(str(work.media[0]), work.job)
+    assert await (await site.client.get(STARS)).json() == {"filenames": [work.archives[0].name]}
+
+    async def delete():
+        if source == "gallery":
+            return (await site.client.delete(work.urls[0])).status
+        return await media(asset.id)
+
+    def fail(session):
+        raise OSError("test rollback")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db.WriteSession.class_, "commit", fail)
+        assert await delete() == 500
+    assert await (await site.client.get(STARS)).json() == {"filenames": [work.archives[0].name]}
+    assert await delete() == 204
+    save(site, ("output", "photo.png", png), job_id=work.job)
+    assert await (await site.client.get(STARS)).json() == {"filenames": []}
